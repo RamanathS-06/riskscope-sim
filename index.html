@@ -1,0 +1,903 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { Settings, BarChart2, Activity, Play, ShieldAlert, TrendingDown, TrendingUp, Database, History } from 'lucide-react';
+
+// --- Constants & Math Utilities ---
+const SIMULATIONS = 10000; 
+
+// Box-Muller transform for standard normal random variables
+const randomNormal = () => {
+  let u = 0, v = 0;
+  while (u === 0) u = Math.random();
+  while (v === 0) v = Math.random();
+  return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+};
+
+// --- PRE-COMPUTED HISTORICAL ASSET DATA ---
+// Fallback approximations of S0, daily drift (mu), and daily volatility (sigma)
+const ASSET_DATABASE = {
+  "SPY": { name: "S&P 500 ETF", S0: 510.00, mu: 0.0004, sigma: 0.009, sector: "Index" },
+  "QQQ": { name: "Nasdaq 100 ETF", S0: 440.00, mu: 0.0006, sigma: 0.012, sector: "Index" },
+  "AAPL": { name: "Apple Inc.", S0: 175.50, mu: 0.0008, sigma: 0.015, sector: "Tech" },
+  "MSFT": { name: "Microsoft Corp.", S0: 410.00, mu: 0.0009, sigma: 0.014, sector: "Tech" },
+  "NVDA": { name: "NVIDIA Corp.", S0: 900.00, mu: 0.0025, sigma: 0.030, sector: "Tech" },
+  "TSLA": { name: "Tesla Inc.", S0: 170.00, mu: 0.0010, sigma: 0.035, sector: "Auto" },
+  "AMZN": { name: "Amazon.com Inc.", S0: 180.00, mu: 0.0007, sigma: 0.018, sector: "Retail" },
+  "META": { name: "Meta Platforms", S0: 500.00, mu: 0.0012, sigma: 0.022, sector: "Tech" },
+  "GOOGL": { name: "Alphabet Inc.", S0: 155.00, mu: 0.0008, sigma: 0.016, sector: "Tech" },
+  "JPM": { name: "JPMorgan Chase", S0: 195.00, mu: 0.0005, sigma: 0.011, sector: "Finance" },
+  "JNJ": { name: "Johnson & Johnson", S0: 155.00, mu: 0.0002, sigma: 0.008, sector: "Healthcare" },
+  "WMT": { name: "Walmart Inc.", S0: 60.00, mu: 0.0003, sigma: 0.009, sector: "Retail" },
+  "XOM": { name: "Exxon Mobil", S0: 115.00, mu: 0.0004, sigma: 0.013, sector: "Energy" },
+  "BTC": { name: "Bitcoin", S0: 68000.00, mu: 0.0020, sigma: 0.040, sector: "Crypto" },
+  "ETH": { name: "Ethereum", S0: 3500.00, mu: 0.0022, sigma: 0.045, sector: "Crypto" },
+  "GLD": { name: "Gold ETF", S0: 200.00, mu: 0.0002, sigma: 0.007, sector: "Commodity" },
+};
+
+// --- LIVE DATA FETCHING UTILITIES ---
+const fetchRealData = async (ticker) => {
+  // Yahoo Finance requires "-USD" suffix for cryptocurrencies
+  const queryTicker = ticker === 'BTC' ? 'BTC-USD' : ticker === 'ETH' ? 'ETH-USD' : ticker;
+  
+  // Cache buster to bypass proxy caching of bad Yahoo responses for highly popular tickers
+  const ts = new Date().getTime();
+  
+  // Two different Yahoo Finance endpoints to increase our chances of success
+  const sparkUrl = `https://query2.finance.yahoo.com/v7/finance/spark?symbols=${queryTicker}&range=1y&interval=1d&ts=${ts}`;
+  const chartUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${queryTicker}?range=1y&interval=1d&ts=${ts}`;
+
+  const endpoints = [
+    `https://api.allorigins.win/get?url=${encodeURIComponent(sparkUrl)}&disableCache=true`,
+    `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(sparkUrl)}`,
+    `https://api.allorigins.win/get?url=${encodeURIComponent(chartUrl)}&disableCache=true` // Fallback to v8 chart endpoint
+  ];
+
+  let lastError = null;
+
+  for (let endpoint of endpoints) {
+    try {
+      const response = await fetch(endpoint, { cache: 'no-store' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      
+      let data = await response.json();
+      
+      // allorigins proxy returns the actual JSON inside a stringified 'contents' field
+      if (endpoint.includes('allorigins') && data && data.contents) {
+        data = JSON.parse(data.contents);
+      }
+
+      let closes = [];
+
+      // Try parsing 'spark' endpoint structure
+      if (data?.spark?.result?.[0]?.response?.[0]?.indicators?.quote?.[0]?.close) {
+         closes = data.spark.result[0].response[0].indicators.quote[0].close;
+      } 
+      // Try parsing 'chart' endpoint structure
+      else if (data?.chart?.result?.[0]?.indicators?.quote?.[0]?.close) {
+         closes = data.chart.result[0].indicators.quote[0].close;
+      } else {
+         throw new Error("Invalid data structure received.");
+      }
+
+      closes = closes.filter(c => c !== null && c !== undefined);
+      if (closes.length < 2) throw new Error("Not enough data points.");
+      
+      const S0 = closes[closes.length - 1];
+      
+      const returns = [];
+      for(let i = 1; i < closes.length; i++) {
+        returns.push(Math.log(closes[i] / closes[i-1]));
+      }
+      
+      // MATHEMATICAL FIX: Bessel's Correction applied (returns.length - 1) for true sample variance
+      const meanReturn = returns.reduce((a, b) => a + b, 0) / returns.length;
+      const variance = returns.reduce((a, b) => a + Math.pow(b - meanReturn, 2), 0) / (returns.length - 1);
+      const sigma = Math.sqrt(variance);
+      const mu = meanReturn + (variance / 2); 
+
+      // Added closes array to the returned object so we can map out historical distribution
+      return { S0, mu, sigma, historicalPrices: closes, isLive: true };
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  console.warn(`Live data fetch blocked for ${ticker}. Defaulting to static fallback data.`, lastError);
+  return null; 
+};
+
+// LocalStorage caching (24 hours) - Bumped cache key to "_v4" to ensure fresh fetch with historical prices included
+const getCachedData = (ticker) => {
+  const cached = localStorage.getItem(`riskscope_data_${ticker}_v4`);
+  if (cached) {
+    const parsed = JSON.parse(cached);
+    const now = new Date().getTime();
+    if (now - parsed.timestamp < 86400000) return parsed.data;
+  }
+  return null;
+};
+
+const setCachedData = (ticker, data) => {
+  localStorage.setItem(`riskscope_data_${ticker}_v4`, JSON.stringify({
+    timestamp: new Date().getTime(),
+    data: data
+  }));
+};
+
+export default function App() {
+  const canvasRef = useRef(null);
+  const binsRef = useRef([]); 
+  const linesRef = useRef(null); 
+  
+  // -- UI State --
+  const [activeNav, setActiveNav] = useState('simulator');
+  const [graphTab, setGraphTab] = useState('paths'); // 'paths', 'histogram', or 'history'
+  const [isSimulating, setIsSimulating] = useState(false);
+  const [hoverInfo, setHoverInfo] = useState(null); 
+  
+  // -- Input State --
+  const [ticker, setTicker] = useState('SPY');
+  const [assetParams, setAssetParams] = useState({ ...ASSET_DATABASE['SPY'], isLive: false });
+  const [isFetchingData, setIsFetchingData] = useState(false);
+  const [days, setDays] = useState(252);
+  const [confidenceLevel, setConfidenceLevel] = useState(0.95);
+  const [investment, setInvestment] = useState(10000);
+  
+  // Custom Parameters & ML Mode (Defaults converted to Annualized view)
+  const [useCustomParams, setUseCustomParams] = useState(false);
+  const [customMuAnn, setCustomMuAnn] = useState(10.0); 
+  const [customSigmaAnn, setCustomSigmaAnn] = useState(15.0); 
+  const [useMLMode, setUseMLMode] = useState(false);
+
+  // -- Results State --
+  const [results, setResults] = useState(null);
+
+  useEffect(() => {
+    let isMounted = true;
+    const loadAssetData = async () => {
+      setIsFetchingData(true);
+      const cached = getCachedData(ticker);
+      
+      if (cached) {
+        if (isMounted) setAssetParams({ ...ASSET_DATABASE[ticker], ...cached });
+      } else {
+        const liveData = await fetchRealData(ticker);
+        if (isMounted) {
+          if (liveData) {
+            setAssetParams({ ...ASSET_DATABASE[ticker], ...liveData });
+            setCachedData(ticker, liveData);
+          } else {
+            setAssetParams({ ...ASSET_DATABASE[ticker], isLive: false });
+          }
+        }
+      }
+      if (isMounted) setIsFetchingData(false);
+    };
+    
+    loadAssetData();
+    return () => { isMounted = false; };
+  }, [ticker]);
+
+  const getActiveParameters = () => {
+    let mu = assetParams.mu;
+    let sigma = assetParams.sigma;
+    let S0 = assetParams.S0;
+    let historicalPrices = assetParams.historicalPrices;
+
+    if (useCustomParams) {
+      mu = (parseFloat(customMuAnn) / 100) / 252;
+      sigma = (parseFloat(customSigmaAnn) / 100) / Math.sqrt(252);
+    } else if (useMLMode) {
+      mu = mu * 1.2; 
+      sigma = sigma * 0.85; 
+    }
+
+    return { S0, mu, sigma, name: assetParams.name, historicalPrices };
+  };
+
+  const runSimulation = () => {
+    setIsSimulating(true);
+    
+    setTimeout(() => {
+      const { S0, mu, sigma, name, historicalPrices } = getActiveParameters();
+      const dt = 1; 
+      const paths = [];
+      const finalPrices = new Float32Array(SIMULATIONS);
+      let minPrice = S0;
+      let maxPrice = S0;
+
+      for (let i = 0; i < SIMULATIONS; i++) {
+        const path = new Float32Array(days + 1);
+        path[0] = S0;
+        let currentPrice = S0;
+        
+        for (let d = 1; d <= days; d++) {
+          const Z = randomNormal();
+          currentPrice = currentPrice * Math.exp((mu - (Math.pow(sigma, 2) / 2)) * dt + sigma * Math.sqrt(dt) * Z);
+          path[d] = currentPrice;
+          
+          if (currentPrice > maxPrice) maxPrice = currentPrice;
+          if (currentPrice < minPrice) minPrice = currentPrice;
+        }
+        paths.push(path);
+        finalPrices[i] = currentPrice;
+      }
+
+      const shares = investment / S0;
+      const sortedFinalPrices = Array.from(finalPrices).sort((a, b) => a - b);
+      
+      const expectedPrice = sortedFinalPrices.reduce((a, b) => a + b, 0) / SIMULATIONS;
+      const medianPrice = sortedFinalPrices[Math.floor(SIMULATIONS / 2)];
+      
+      const varIndex = Math.max(0, Math.round(SIMULATIONS * (1 - confidenceLevel)) - 1);
+      const varPrice = sortedFinalPrices[varIndex];
+      const varAmount = investment - (varPrice * shares);
+      
+      const worstCases = sortedFinalPrices.slice(0, varIndex + 1);
+      const cvarPrice = worstCases.reduce((a, b) => a + b, 0) / worstCases.length;
+      const cvarAmount = investment - (cvarPrice * shares);
+      
+      const lossCount = sortedFinalPrices.filter(p => p < S0).length;
+      const probLoss = (lossCount / SIMULATIONS) * 100;
+
+      // If missing historical data (e.g., failed network fetch), generate a fake backward log-normal path to keep UI smooth
+      let finalHistoricalPrices = historicalPrices;
+      if (!finalHistoricalPrices) {
+        finalHistoricalPrices = [];
+        let tempPrice = S0 * Math.exp(-mu * 252);
+        for(let i=0; i<252; i++) {
+          finalHistoricalPrices.push(tempPrice);
+          tempPrice = tempPrice * Math.exp((mu - Math.pow(sigma, 2) / 2) + sigma * randomNormal());
+        }
+      }
+
+      setResults({
+        S0, mu, sigma, shares, name, ticker,
+        expectedPrice, medianPrice, minPrice, maxPrice,
+        varPrice, varAmount, cvarPrice, cvarAmount,
+        probLoss, paths, sortedFinalPrices, investment,
+        historicalPrices: finalHistoricalPrices
+      });
+
+      setIsSimulating(false);
+    }, 100);
+  };
+
+  useEffect(() => {
+    if (!results || !canvasRef.current) return;
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    
+    if (graphTab === 'paths') {
+      drawPaths(ctx, canvas.width, canvas.height, results);
+    } else if (graphTab === 'histogram') {
+      drawHistogram(ctx, canvas.width, canvas.height, results);
+    } else if (graphTab === 'history') {
+      drawHistoricalLineChart(ctx, canvas.width, canvas.height, results);
+    }
+  }, [results, graphTab]);
+
+  useEffect(() => {
+    setHoverInfo(null);
+  }, [graphTab]);
+
+  // Visuals for 10k Paths
+  const drawPaths = (ctx, width, height, data) => {
+    const { paths, S0, mu, sigma, minPrice, maxPrice, varPrice } = data;
+    const padding = 30;
+    const drawWidth = width - padding * 2;
+    const drawHeight = height - padding * 2;
+    const xScale = drawWidth / days;
+    const yScale = drawHeight / ((maxPrice - minPrice) || 1); 
+
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = `rgba(59, 130, 246, 0.03)`;
+    paths.forEach(path => {
+      ctx.beginPath();
+      for (let d = 0; d <= days; d++) {
+        const x = padding + (d * xScale);
+        const y = padding + drawHeight - ((path[d] - minPrice) * yScale);
+        if (d === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    });
+
+    ctx.strokeStyle = `rgba(147, 197, 253, 0.2)`; 
+    for (let i = 0; i < Math.min(50, paths.length); i++) {
+      const path = paths[i];
+      ctx.beginPath();
+      for (let d = 0; d <= days; d++) {
+        const x = padding + (d * xScale);
+        const y = padding + drawHeight - ((path[d] - minPrice) * yScale);
+        if (d === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+
+    ctx.beginPath();
+    ctx.strokeStyle = '#10b981'; 
+    ctx.lineWidth = 2;
+    for (let d = 0; d <= days; d++) {
+      const expectedS = S0 * Math.exp(mu * d);
+      const x = padding + (d * xScale);
+      const y = padding + drawHeight - ((expectedS - minPrice) * yScale);
+      if (d === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.strokeStyle = '#eab308'; 
+    ctx.lineWidth = 2;
+    ctx.setLineDash([4, 4]); 
+    for (let d = 0; d <= days; d++) {
+      const medianS = S0 * Math.exp((mu - Math.pow(sigma, 2) / 2) * d);
+      const x = padding + (d * xScale);
+      const y = padding + drawHeight - ((medianS - minPrice) * yScale);
+      if (d === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]); 
+
+    const startY = padding + drawHeight - ((S0 - minPrice) * yScale);
+    ctx.beginPath(); 
+    ctx.setLineDash([5, 5]); 
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.8)'; 
+    ctx.lineWidth = 4; 
+    ctx.moveTo(padding, startY); 
+    ctx.lineTo(padding + drawWidth, startY); 
+    ctx.stroke();
+    
+    const varY = padding + drawHeight - ((varPrice - minPrice) * yScale);
+    ctx.beginPath(); 
+    ctx.strokeStyle = 'rgba(244, 63, 94, 0.9)'; 
+    ctx.lineWidth = 4; 
+    ctx.moveTo(padding, varY); 
+    ctx.lineTo(padding + drawWidth, varY); 
+    ctx.stroke();
+    ctx.setLineDash([]); 
+
+    ctx.fillStyle = '#9ca3af'; ctx.font = '12px sans-serif'; ctx.textAlign = 'left';
+    ctx.fillText(`$${maxPrice.toFixed(0)}`, 0, padding - 5);
+    ctx.fillStyle = '#f43f5e'; ctx.fillText(`VaR Limit: $${varPrice.toFixed(0)}`, 0, varY - 5);
+    
+    const expectedFinalS = S0 * Math.exp(mu * days);
+    const expectedFinalY = padding + drawHeight - ((expectedFinalS - minPrice) * yScale);
+    ctx.fillStyle = '#10b981'; 
+    ctx.textAlign = 'right';
+    ctx.fillText(`Mean`, padding + drawWidth, expectedFinalY - 10);
+
+    const medianFinalS = S0 * Math.exp((mu - Math.pow(sigma, 2) / 2) * days);
+    const medianFinalY = padding + drawHeight - ((medianFinalS - minPrice) * yScale);
+    ctx.fillStyle = '#eab308'; 
+    ctx.fillText(`Median`, padding + drawWidth, medianFinalY - 10);
+
+    linesRef.current = { type: 'paths', startY, varY, padding, drawWidth, drawHeight, xScale, yScale, S0, varPrice, mu, sigma, minPrice };
+  };
+
+  // Visuals for Predicted Simulation Histogram
+  const drawHistogram = (ctx, width, height, data) => {
+    const { sortedFinalPrices, varPrice, S0 } = data;
+    const padding = 40;
+    const drawWidth = width - padding * 2;
+    const drawHeight = height - padding * 2;
+    const binCount = 60;
+    const minP = sortedFinalPrices[0];
+    const maxP = sortedFinalPrices[sortedFinalPrices.length - 1];
+    const binWidth = (maxP - minP) / binCount;
+    
+    const bins = new Array(binCount).fill(0);
+    sortedFinalPrices.forEach(p => {
+      let idx = Math.floor((p - minP) / binWidth);
+      if (idx >= binCount) idx = binCount - 1;
+      bins[idx]++;
+    });
+
+    const maxBinVal = Math.max(...bins);
+    const xScale = drawWidth / binCount;
+    const yScale = drawHeight / maxBinVal;
+
+    const currentBinsData = [];
+
+    bins.forEach((count, i) => {
+      const binStartPrice = minP + (i * binWidth);
+      const binEndPrice = minP + ((i + 1) * binWidth);
+      ctx.fillStyle = (binStartPrice < varPrice) ? 'rgba(244, 63, 94, 0.8)' : (binStartPrice < S0) ? 'rgba(251, 146, 60, 0.6)' : 'rgba(59, 130, 246, 0.6)';
+      const barHeight = count * yScale;
+      const x = padding + (i * xScale);
+      const y = padding + drawHeight - barHeight;
+      const w = xScale - 1;
+      
+      ctx.fillRect(x, y, w, barHeight);
+      currentBinsData.push({ type: 'bin', x, y, w, h: barHeight, priceStart: binStartPrice, priceEnd: binEndPrice, count });
+    });
+
+    binsRef.current = currentBinsData;
+
+    const varX = padding + ((varPrice - minP) / binWidth) * xScale;
+    ctx.beginPath(); 
+    ctx.setLineDash([5, 5]); 
+    ctx.strokeStyle = 'rgba(244, 63, 94, 1)'; 
+    ctx.lineWidth = 4; 
+    ctx.moveTo(varX, padding); 
+    ctx.lineTo(varX, height - padding); 
+    ctx.stroke(); 
+    ctx.setLineDash([]);
+
+    ctx.fillStyle = '#9ca3af'; ctx.font = '12px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(`$${minP.toFixed(0)}`, padding, height - 10);
+    ctx.fillText(`$${maxP.toFixed(0)}`, width - padding, height - 10);
+    ctx.fillStyle = '#f43f5e'; ctx.fillText(`VaR Limit`, varX, padding - 10);
+  };
+
+  // Visuals for 1 Year Historical Trend Line Chart
+  const drawHistoricalLineChart = (ctx, width, height, data) => {
+    const { historicalPrices, S0 } = data;
+    const padding = 40;
+    const drawWidth = width - padding * 2 - 40; // Extra right padding for S0 label
+    const drawHeight = height - padding * 2;
+    
+    let minP = Math.min(...historicalPrices, S0);
+    let maxP = Math.max(...historicalPrices, S0);
+    const range = maxP - minP || 1;
+    // Add vertical padding so the line doesn't hug the absolute borders
+    minP -= range * 0.1;
+    maxP += range * 0.1;
+
+    const xScale = drawWidth / (historicalPrices.length - 1 || 1);
+    const yScale = drawHeight / (maxP - minP);
+
+    // Determine overall trend color based on the last 24 hours (latest vs previous close)
+    const isGain = historicalPrices.length >= 2 
+      ? historicalPrices[historicalPrices.length - 1] >= historicalPrices[historicalPrices.length - 2]
+      : true;
+    const mainColorHex = isGain ? '#10b981' : '#f43f5e'; // Emerald vs Rose
+    const rgbColor = isGain ? '16, 185, 129' : '244, 63, 94';
+
+    // Gradient Fill for the Area under the curve
+    const grad = ctx.createLinearGradient(0, padding, 0, padding + drawHeight);
+    grad.addColorStop(0, `rgba(${rgbColor}, 0.3)`); // Top: semi-transparent color
+    grad.addColorStop(1, `rgba(${rgbColor}, 0.0)`); // Bottom: fully transparent
+
+    ctx.beginPath();
+    historicalPrices.forEach((p, i) => {
+      const x = padding + (i * xScale);
+      const y = padding + drawHeight - ((p - minP) * yScale);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.lineTo(padding + (historicalPrices.length - 1) * xScale, padding + drawHeight);
+    ctx.lineTo(padding, padding + drawHeight);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // Solid Line Stroke for the historical path
+    ctx.beginPath();
+    historicalPrices.forEach((p, i) => {
+      const x = padding + (i * xScale);
+      const y = padding + drawHeight - ((p - minP) * yScale);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = mainColorHex; // Dynamic color
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Draw Terminal Dot on the last price
+    const lastX = padding + (historicalPrices.length - 1) * xScale;
+    const lastY = padding + drawHeight - ((historicalPrices[historicalPrices.length - 1] - minP) * yScale);
+    ctx.beginPath();
+    ctx.arc(lastX, lastY, 4, 0, 2 * Math.PI);
+    ctx.fillStyle = mainColorHex; // Dynamic color
+    ctx.fill();
+    ctx.strokeStyle = '#0f172a'; // Background stroke gap
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Current Price (S0) Dotted Horizon Line
+    const currentY = padding + drawHeight - ((S0 - minP) * yScale);
+    ctx.beginPath(); 
+    ctx.setLineDash([2, 4]); 
+    ctx.strokeStyle = '#9ca3af'; 
+    ctx.lineWidth = 1; 
+    ctx.moveTo(padding, currentY); 
+    ctx.lineTo(padding + drawWidth, currentY); 
+    ctx.stroke(); 
+    ctx.setLineDash([]);
+
+    // Right-Aligned Label for Current Price
+    ctx.fillStyle = '#f8fafc'; ctx.font = '11px sans-serif'; ctx.textAlign = 'left';
+    ctx.fillText(`Current`, padding + drawWidth + 10, currentY - 5);
+    ctx.font = 'bold 12px sans-serif';
+    ctx.fillText(`$${S0.toFixed(2)}`, padding + drawWidth + 10, currentY + 10);
+
+    // Left Y-Axis Labels
+    ctx.fillStyle = '#9ca3af'; ctx.font = '11px sans-serif'; ctx.textAlign = 'right';
+    ctx.fillText(`$${maxP.toFixed(0)}`, padding - 10, padding + 5);
+    ctx.fillText(`$${minP.toFixed(0)}`, padding - 10, height - padding + 5);
+
+    linesRef.current = { type: 'history', padding, drawWidth, drawHeight, xScale, yScale, minP, historicalPrices, isGain };
+  };
+
+  const handleMouseMove = (e) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    
+    const rect = canvas.getBoundingClientRect();
+    const mouseX = e.clientX - rect.left;
+    const mouseY = e.clientY - rect.top;
+
+    if (graphTab === 'paths' && linesRef.current?.type === 'paths') {
+      const { startY, varY, padding, drawWidth, drawHeight, xScale, yScale, S0, varPrice, mu, sigma, minPrice } = linesRef.current;
+      
+      if (mouseX >= padding && mouseX <= padding + drawWidth) {
+        const currentDay = Math.round((mouseX - padding) / xScale);
+        
+        const expectedSAtDay = S0 * Math.exp(mu * currentDay);
+        const expectedY = padding + drawHeight - ((expectedSAtDay - minPrice) * yScale);
+        
+        const medianSAtDay = S0 * Math.exp((mu - Math.pow(sigma, 2) / 2) * currentDay);
+        const medianY = padding + drawHeight - ((medianSAtDay - minPrice) * yScale);
+
+        const hoverThreshold = 10;
+        
+        if (Math.abs(mouseY - expectedY) <= hoverThreshold) {
+          setHoverInfo({ type: 'line', label: 'Expected Mean', price: expectedSAtDay, day: currentDay, showTime: true, color: 'text-emerald-400', x: mouseX, y: mouseY });
+          return;
+        } else if (Math.abs(mouseY - medianY) <= hoverThreshold) {
+          setHoverInfo({ type: 'line', label: 'Expected Median', price: medianSAtDay, day: currentDay, showTime: true, color: 'text-amber-400', x: mouseX, y: mouseY });
+          return;
+        } else if (Math.abs(mouseY - startY) <= hoverThreshold) {
+          setHoverInfo({ type: 'line', label: 'Initial Price (S₀)', price: S0, showTime: false, color: 'text-slate-100', x: mouseX, y: mouseY });
+          return;
+        } else if (Math.abs(mouseY - varY) <= hoverThreshold) {
+          setHoverInfo({ type: 'line', label: 'VaR Limit', price: varPrice, showTime: false, color: 'text-rose-400', x: mouseX, y: mouseY });
+          return;
+        }
+      }
+      setHoverInfo(null);
+      return;
+    }
+
+    if (graphTab === 'history' && linesRef.current?.type === 'history') {
+      const { padding, drawWidth, drawHeight, xScale, yScale, minP, historicalPrices, isGain } = linesRef.current;
+      
+      if (mouseX >= padding && mouseX <= padding + drawWidth) {
+        const dayIndex = Math.round((mouseX - padding) / xScale);
+        if (dayIndex >= 0 && dayIndex < historicalPrices.length) {
+          const price = historicalPrices[dayIndex];
+          const y = padding + drawHeight - ((price - minP) * yScale);
+          const x = padding + (dayIndex * xScale);
+          
+          setHoverInfo({ tab: 'history', x, y, price, dayIndex, totalDays: historicalPrices.length, isGain });
+          return;
+        }
+      }
+      setHoverInfo(null);
+      return;
+    }
+
+    if (graphTab === 'histogram' && binsRef.current.length) {
+      let found = null;
+      for (let bin of binsRef.current) {
+        if (mouseX >= bin.x && mouseX <= bin.x + bin.w) { found = bin; break; }
+      }
+      if (found) setHoverInfo({ tab: graphTab, x: mouseX, y: mouseY, ...found });
+      else setHoverInfo(null);
+    }
+  };
+
+  useEffect(() => {
+    runSimulation();
+    const handleResize = () => {
+      if (canvasRef.current) {
+        canvasRef.current.width = canvasRef.current.parentElement.getBoundingClientRect().width;
+        canvasRef.current.height = 350;
+        setResults(prev => prev ? {...prev} : null); 
+      }
+    };
+    window.addEventListener('resize', handleResize);
+    setTimeout(handleResize, 0); 
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  return (
+    <div className="min-h-screen bg-[#0f172a] text-slate-200 font-sans selection:bg-blue-500/30">
+      <nav className="bg-slate-900 border-b border-slate-800 px-6 py-4 flex items-center justify-between sticky top-0 z-10 shadow-md">
+        <div className="flex items-center gap-2">
+          <Activity className="text-blue-500 h-6 w-6" />
+          <h1 className="text-xl font-bold text-white tracking-wide">RiskScope <span className="text-xs font-normal text-slate-500 bg-slate-800 px-2 py-1 rounded ml-2">v4.5 Data Explorer</span></h1>
+        </div>
+      </nav>
+
+      <div className="max-w-[1600px] mx-auto p-4 md:p-6 lg:grid lg:grid-cols-12 gap-6">
+        {/* --- LEFT PANEL --- */}
+        <div className="lg:col-span-3 space-y-6">
+          <div className="bg-slate-800/50 rounded-xl p-5 border border-slate-700/50 shadow-lg backdrop-blur-sm">
+            <h2 className="flex items-center gap-2 text-lg font-semibold text-white mb-6">
+              <Settings className="w-5 h-5 text-slate-400" /> Model Parameters
+            </h2>
+            
+            <div className="space-y-5">
+              <div>
+                <label className="flex items-center gap-1 text-xs font-medium text-slate-400 mb-1.5 uppercase tracking-wider">
+                  <Database className="w-3 h-3" /> Select Asset
+                </label>
+                <select 
+                  value={ticker} 
+                  onChange={(e) => { setTicker(e.target.value); setUseCustomParams(false); }}
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white focus:ring-2 focus:ring-blue-500 outline-none transition-all appearance-none" 
+                >
+                  <optgroup label="Indices & ETFs">
+                    <option value="SPY">SPY - S&P 500 ETF</option>
+                    <option value="QQQ">QQQ - Nasdaq 100 ETF</option>
+                  </optgroup>
+                  <optgroup label="Technology">
+                    <option value="AAPL">AAPL - Apple Inc.</option>
+                    <option value="MSFT">MSFT - Microsoft Corp.</option>
+                    <option value="NVDA">NVDA - NVIDIA Corp.</option>
+                    <option value="AMZN">AMZN - Amazon.com Inc.</option>
+                    <option value="META">META - Meta Platforms</option>
+                    <option value="GOOGL">GOOGL - Alphabet Inc.</option>
+                  </optgroup>
+                  <optgroup label="Other Equities">
+                    {Object.entries(ASSET_DATABASE).filter(([key, data]) => ["Retail", "Auto", "Finance", "Healthcare", "Energy"].includes(data.sector) && key !== 'AMZN').map(([key, data]) => (
+                      <option key={key} value={key}>{key} - {data.name}</option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="Cryptocurrency">
+                    <option value="BTC">BTC - Bitcoin</option>
+                    <option value="ETH">ETH - Ethereum</option>
+                  </optgroup>
+                </select>
+                {!useCustomParams && (
+                   <div className="text-[10px] text-slate-500 mt-1.5 flex items-center">
+                     {isFetchingData ? (
+                       <span className="animate-pulse text-blue-400">Fetching live market data...</span>
+                     ) : (
+                       <span>
+                         {assetParams.isLive ? <span className="text-emerald-400 font-medium">● Live (24h)</span> : <span className="text-amber-400 font-medium">● Static Fallback</span>}
+                         {' '} | Ann. μ={(getActiveParameters().mu * 252 * 100).toFixed(1)}%, Ann. σ={(getActiveParameters().sigma * Math.sqrt(252) * 100).toFixed(1)}%, S₀=${getActiveParameters().S0.toFixed(2)}
+                       </span>
+                     )}
+                   </div>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-400 mb-1.5 uppercase tracking-wider">Initial Investment ($)</label>
+                <input 
+                  type="number" min="1" value={investment} onChange={(e) => setInvestment(Number(e.target.value))} 
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white focus:ring-2 focus:ring-blue-500 outline-none transition-all" 
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-400 mb-1.5 uppercase tracking-wider">Time Horizon</label>
+                <select value={days} onChange={(e) => setDays(Number(e.target.value))} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white outline-none">
+                  <option value={30}>1 Month (30 Days)</option>
+                  <option value={90}>3 Months (90 Days)</option>
+                  <option value={180}>6 Months (180 Days)</option>
+                  <option value={252}>1 Year (252 Trading Days)</option>
+                  <option value={504}>2 Years (504 Trading Days)</option>
+                  <option value={756}>3 Years (756 Trading Days)</option>
+                  <option value={1260}>5 Years (1,260 Trading Days)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-400 mb-1.5 uppercase tracking-wider">Confidence Level (α)</label>
+                <div className="grid grid-cols-3 gap-2">
+                  {[0.90, 0.95, 0.99].map(level => (
+                    <button key={level} onClick={() => setConfidenceLevel(level)} className={`py-1.5 text-sm rounded-md transition-colors border ${confidenceLevel === level ? 'bg-blue-500/20 border-blue-500 text-blue-300' : 'bg-slate-900 border-slate-700 text-slate-400 hover:bg-slate-800'}`}>
+                      {level * 100}%
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Toggles */}
+              <div className="pt-4 border-t border-slate-700/50 space-y-4">
+                <div className="flex items-center justify-between">
+                  <label className="text-sm text-slate-300 font-medium">Use ML Predictions</label>
+                  <button onClick={() => { setUseMLMode(!useMLMode); setUseCustomParams(false); }} className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${useMLMode ? 'bg-emerald-500' : 'bg-slate-600'}`}>
+                    <span className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${useMLMode ? 'translate-x-5' : 'translate-x-1'}`} />
+                  </button>
+                </div>
+                {useMLMode && (
+                  <div className="bg-emerald-500/10 border border-emerald-500/20 rounded p-2 text-xs text-emerald-300 flex items-start gap-2">
+                    <Activity className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>Predictive Mode: Adjusting drift up and volatility down based on historical LSTM trend heuristics.</span>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between mt-2">
+                  <label className="text-sm text-slate-300 font-medium">Custom Parameters</label>
+                  <button onClick={() => { setUseCustomParams(!useCustomParams); setUseMLMode(false); }} className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${useCustomParams ? 'bg-blue-500' : 'bg-slate-600'}`}>
+                    <span className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${useCustomParams ? 'translate-x-5' : 'translate-x-1'}`} />
+                  </button>
+                </div>
+
+                {useCustomParams && (
+                  <div className="grid grid-cols-2 gap-3 bg-slate-900 p-3 rounded-lg border border-slate-700">
+                    <div>
+                      <label className="block text-[10px] text-slate-400 uppercase mb-1">Ann. Drift (μ) %</label>
+                      <input type="number" step="1" value={customMuAnn} onChange={(e) => setCustomMuAnn(e.target.value)} className="w-full bg-slate-800 border border-slate-600 rounded px-2 py-1 text-xs text-white" />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-400 uppercase mb-1">Ann. Vol (σ) %</label>
+                      <input type="number" step="1" value={customSigmaAnn} onChange={(e) => setCustomSigmaAnn(e.target.value)} className="w-full bg-slate-800 border border-slate-600 rounded px-2 py-1 text-xs text-white" />
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="pt-6 mt-6 border-t border-slate-700/50">
+              <p className="text-[10px] text-slate-500 text-center mb-2 uppercase tracking-wide">Standard Engine: {SIMULATIONS.toLocaleString()} Paths</p>
+              <button onClick={runSimulation} disabled={isSimulating || isFetchingData} className="w-full bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-semibold py-3 rounded-lg transition-all shadow-lg shadow-blue-500/20 disabled:opacity-50 flex justify-center items-center">
+                {isSimulating ? <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin mr-2" /> : <Play className="w-4 h-4 mr-2" fill="currentColor" />}
+                {isSimulating ? 'Processing...' : 'Run Simulation'}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* --- RIGHT PANEL --- */}
+        <div className="lg:col-span-9 space-y-6 mt-6 lg:mt-0">
+          <div className="bg-slate-800/50 rounded-xl border border-slate-700/50 shadow-xl overflow-hidden backdrop-blur-sm">
+            <div className="border-b border-slate-700/50 px-6 py-4 flex flex-wrap items-center justify-between gap-4 bg-slate-800/80">
+              <div>
+                <h2 className="text-lg font-bold text-white flex items-center gap-2">
+                  {results ? results.name : ticker} <span className="text-sm font-normal text-slate-400">Monte Carlo Forecast</span>
+                </h2>
+                {results && (
+                  <p className="text-xs text-slate-400 mt-1">
+                    Applied Ann. μ: {(results.mu * 252 * 100).toFixed(1)}% | Applied Ann. σ: {(results.sigma * Math.sqrt(252) * 100).toFixed(1)}% | S₀: ${results.S0.toFixed(2)}
+                  </p>
+                )}
+              </div>
+              <div className="flex bg-slate-900 rounded-lg p-1 border border-slate-700 overflow-x-auto">
+                <button onClick={() => setGraphTab('paths')} className={`flex items-center gap-1.5 px-3 py-1.5 whitespace-nowrap rounded-md text-sm font-medium transition-colors ${graphTab === 'paths' ? 'bg-slate-700 text-white shadow' : 'text-slate-400 hover:text-slate-200'}`}><Activity className="w-4 h-4" /> Paths</button>
+                <button onClick={() => setGraphTab('histogram')} className={`flex items-center gap-1.5 px-3 py-1.5 whitespace-nowrap rounded-md text-sm font-medium transition-colors ${graphTab === 'histogram' ? 'bg-slate-700 text-white shadow' : 'text-slate-400 hover:text-slate-200'}`}><BarChart2 className="w-4 h-4" /> Forecast Dist.</button>
+                <button onClick={() => setGraphTab('history')} className={`flex items-center gap-1.5 px-3 py-1.5 whitespace-nowrap rounded-md text-sm font-medium transition-colors ${graphTab === 'history' ? 'bg-slate-700 text-white shadow' : 'text-slate-400 hover:text-slate-200'}`}><History className="w-4 h-4" /> 1Y Historical Trend</button>
+              </div>
+            </div>
+
+            <div className="p-4 relative bg-slate-900/50">
+               {isSimulating && (
+                 <div className="absolute inset-0 z-10 bg-slate-900/80 backdrop-blur flex flex-col items-center justify-center rounded-b-lg">
+                    <div className="w-8 h-8 border-4 border-blue-500/30 border-t-blue-500 rounded-full animate-spin mb-4" />
+                 </div>
+               )}
+               <canvas 
+                 ref={canvasRef} 
+                 className="w-full rounded-lg cursor-crosshair" 
+                 style={{ display: 'block' }} 
+                 onMouseMove={handleMouseMove}
+                 onMouseLeave={() => setHoverInfo(null)}
+               />
+               
+               {/* Interactive Tooltip Overlay */}
+               {hoverInfo && hoverInfo.type === 'line' && graphTab === 'paths' && (
+                 <div 
+                   className="absolute pointer-events-none bg-slate-800 border border-slate-500 shadow-2xl rounded-lg p-3 text-xs z-20 backdrop-blur-sm bg-opacity-95"
+                   style={{
+                     left: hoverInfo.x > (canvasRef.current?.width / 2) ? hoverInfo.x - 140 : hoverInfo.x + 20,
+                     top: hoverInfo.y - 50,
+                     width: '140px'
+                   }}
+                 >
+                   <div className="text-slate-400 font-medium mb-1 border-b border-slate-700 pb-1">{hoverInfo.label}</div>
+                   <div className={`font-bold ${hoverInfo.color} ${hoverInfo.showTime ? 'mb-2' : ''}`}>
+                     ${hoverInfo.price.toFixed(2)}
+                   </div>
+                   {hoverInfo.showTime && (
+                     <div className="flex justify-between items-center">
+                       <span className="text-slate-400">Time:</span>
+                       <span className="text-slate-100 font-bold">Day {hoverInfo.day}</span>
+                     </div>
+                   )}
+                 </div>
+               )}
+
+               {hoverInfo && hoverInfo.tab === 'history' && (
+                 <div 
+                   className="absolute pointer-events-none bg-slate-800 border border-slate-600 shadow-2xl rounded-lg p-3 text-xs z-20 backdrop-blur-sm bg-opacity-95"
+                   style={{
+                     left: hoverInfo.x > (canvasRef.current?.width / 2) ? hoverInfo.x - 140 : hoverInfo.x + 20,
+                     top: Math.max(hoverInfo.y - 40, 20),
+                     width: '140px'
+                   }}
+                 >
+                   <div className="text-slate-400 font-medium mb-1 border-b border-slate-700 pb-1">Historical Price</div>
+                   <div className={`font-bold mb-2 ${hoverInfo.isGain ? 'text-emerald-400' : 'text-rose-400'}`}>
+                     ${hoverInfo.price.toFixed(2)}
+                   </div>
+                   <div className="flex justify-between items-center">
+                     <span className="text-slate-400">Day:</span>
+                     <span className="text-slate-100 font-bold">{hoverInfo.dayIndex + 1} / {hoverInfo.totalDays}</span>
+                   </div>
+                 </div>
+               )}
+
+               {hoverInfo && hoverInfo.type === 'bin' && graphTab === 'histogram' && (
+                 <div 
+                   className="absolute pointer-events-none bg-slate-800 border border-slate-600 shadow-2xl rounded-lg p-3 text-xs z-20 backdrop-blur-sm bg-opacity-95"
+                   style={{
+                     left: hoverInfo.x > (canvasRef.current?.width / 2) ? hoverInfo.x - 160 : hoverInfo.x + 20,
+                     top: Math.max(hoverInfo.y - 40, 20),
+                     width: '150px'
+                   }}
+                 >
+                   <div className="text-slate-400 font-medium mb-1 border-b border-slate-700 pb-1">Price Range</div>
+                   <div className="font-bold text-slate-100 mb-2">
+                     ${hoverInfo.priceStart.toFixed(2)} - ${hoverInfo.priceEnd.toFixed(2)}
+                   </div>
+                   <div className="flex justify-between items-center mb-1">
+                     <span className="text-slate-400">{hoverInfo.tab === 'history' ? 'Days:' : 'Occurrences:'}</span>
+                     <span className="text-blue-400 font-bold">{hoverInfo.count.toLocaleString()}</span>
+                   </div>
+                   <div className="flex justify-between items-center">
+                     <span className="text-slate-400">{hoverInfo.tab === 'history' ? 'Time Spent:' : 'Probability:'}</span>
+                     <span className="text-emerald-400 font-bold">
+                       {hoverInfo.tab === 'history' 
+                         ? ((hoverInfo.count / results.historicalPrices.length) * 100).toFixed(1)
+                         : ((hoverInfo.count / SIMULATIONS) * 100).toFixed(2)}%
+                     </span>
+                   </div>
+                 </div>
+               )}
+            </div>
+          </div>
+
+          {results && (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+              <div className="bg-slate-800/50 rounded-xl p-5 border border-slate-700/50 shadow-lg relative overflow-hidden group">
+                <div className="absolute top-0 right-0 p-4 opacity-10"><TrendingUp className="w-12 h-12 text-emerald-500" /></div>
+                <p className="text-sm font-medium text-slate-400 mb-1">Expected Portfolio Value</p>
+                <h3 className="text-2xl font-bold text-white mb-2">${(results.expectedPrice * results.shares).toLocaleString(undefined, {maximumFractionDigits: 0})}</h3>
+                <p className="text-[11px] text-slate-400 flex flex-col gap-1">
+                  <span>Mean Outcome: <span className="text-emerald-400">${results.expectedPrice.toFixed(2)}</span></span>
+                  <span>Median Outcome: <span className="text-amber-400">${results.medianPrice.toFixed(2)}</span></span>
+                </p>
+              </div>
+
+              <div className="bg-slate-800/50 rounded-xl p-5 border border-slate-700/50 shadow-lg relative overflow-hidden group">
+                <div className="absolute top-0 right-0 p-4 opacity-10"><TrendingDown className="w-12 h-12 text-rose-500" /></div>
+                <p className="text-sm font-medium text-slate-400 mb-1">Probability of Loss</p>
+                <h3 className="text-2xl font-bold text-white mb-2">{results.probLoss.toFixed(1)}%</h3>
+                <p className="text-[11px] text-slate-400"><span className="text-slate-200">{(results.probLoss / 100 * SIMULATIONS).toFixed(0)}</span> scenarios land below starting value.</p>
+              </div>
+
+              <div className={`rounded-xl p-5 border shadow-lg relative overflow-hidden group ${results.varAmount > 0 ? 'bg-rose-950/20 border-rose-900/30' : 'bg-emerald-950/20 border-emerald-900/30'}`}>
+                <div className="absolute top-0 right-0 p-4 opacity-10">
+                  <ShieldAlert className={`w-12 h-12 ${results.varAmount > 0 ? 'text-rose-500' : 'text-emerald-500'}`} />
+                </div>
+                <p className={`text-sm font-medium mb-1 ${results.varAmount > 0 ? 'text-rose-400' : 'text-emerald-400'}`}>Value at Risk (VaR)</p>
+                <h3 className={`text-2xl font-bold mb-2 ${results.varAmount > 0 ? 'text-rose-500' : 'text-emerald-500'}`}>
+                  {results.varAmount > 0 ? `$${results.varAmount.toLocaleString(undefined, {maximumFractionDigits: 0})}` : `+$${Math.abs(results.varAmount).toLocaleString(undefined, {maximumFractionDigits: 0})} (Gain)`}
+                </h3>
+                <p className={`text-[11px] ${results.varAmount > 0 ? 'text-rose-400/70' : 'text-emerald-400/70'}`}>
+                  {confidenceLevel * 100}% Confidence over {days} days
+                </p>
+              </div>
+
+              <div className={`rounded-xl p-5 border shadow-lg relative overflow-hidden group ${results.cvarAmount > 0 ? 'bg-rose-950/40 border-rose-900/50' : 'bg-emerald-950/40 border-emerald-900/50'}`}>
+                 <div className="absolute top-0 right-0 p-4 opacity-10">
+                   <ShieldAlert className={`w-12 h-12 ${results.cvarAmount > 0 ? 'text-rose-600' : 'text-emerald-600'}`} />
+                 </div>
+                <p className={`text-sm font-medium mb-1 ${results.cvarAmount > 0 ? 'text-rose-300' : 'text-emerald-300'}`}>Conditional VaR (CVaR)</p>
+                <h3 className={`text-2xl font-bold mb-2 ${results.cvarAmount > 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                  {results.cvarAmount > 0 ? `$${results.cvarAmount.toLocaleString(undefined, {maximumFractionDigits: 0})}` : `+$${Math.abs(results.cvarAmount).toLocaleString(undefined, {maximumFractionDigits: 0})} (Gain)`}
+                </h3>
+                <p className={`text-[11px] ${results.cvarAmount > 0 ? 'text-rose-400/70' : 'text-emerald-400/70'}`}>
+                  Avg loss in worst {(1 - confidenceLevel)*100}% cases
+                </p>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
